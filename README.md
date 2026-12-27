@@ -22,7 +22,7 @@ Zero heavy browser-automation dependencies (no Playwright/Puppeteer required —
 ## Installation
 
 ```bash
-git clone https://github.com/beotam/mailogin-mcp.git
+git clone https://github.com/dongocanh0501/mailogin-mcp.git
 cd mailogin-mcp
 npm install
 chmod +x src/index.mjs scripts/mailogin-camoucat-wrapper

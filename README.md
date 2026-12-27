@@ -2,9 +2,10 @@
 
 MCP (Model Context Protocol) server for **MaiLogin** antidetect desktop browser (`antibrowser`).
 
-Provides **19 MCP tools** to manage profiles/proxies via MaiLogin's local SQLite WAL database & Local HTTP API (`127.0.0.1:50325`), and automate browser tabs uniformly across both engines:
+Provides **35 MCP tools** to manage browser profiles, Android emulators, and proxies via MaiLogin's local SQLite WAL database & Local HTTP API (`127.0.0.1:50325`), and automate uniformly across:
 - **Chromium C++** (`Fingerprint Chromium`) via raw **CDP** (`WebSocket` + HTTP)
 - **Camoufox (`firefox`)** via **W3C WebDriver BiDi** (`navigator.webdriver === false`)
+- **Android Emulators** via **AVD / `emulator` / `adb` / `uiautomator`** (including auto-attach to emulators launched from the MaiLogin UI)
 
 Zero heavy browser-automation dependencies (no Playwright/Puppeteer required — uses Node.js 24 built-in `node:sqlite`, `fetch`, and `WebSocket`).
 
@@ -16,6 +17,7 @@ Zero heavy browser-automation dependencies (no Playwright/Puppeteer required —
 - **MaiLogin** running locally with Local API enabled (default `http://127.0.0.1:50325`)
 - For Chromium automation: **Fingerprint Chromium C++** installed in MaiLogin Settings + **Auto CDP on Launch** enabled
 - For Camoufox automation: **Camoufox** installed + `scripts/mailogin-camoucat-wrapper` configured as `firefox_browser_path`
+- For Android automation: **Android SDK** (`~/Android/Sdk` with `emulator`, `platform-tools/adb`, and a system image such as `android-34`) + `/dev/kvm` on Linux. *(Optional: install **ADBKeyboard** `com.android.adbkeyboard/.AdbIME` on the emulator for Vietnamese/Unicode text input.)*
 
 ---
 
@@ -61,7 +63,7 @@ MaiLogin launches Camoufox (`camoucat`) without `--remote-debugging-port` by def
 
 ---
 
-## Available MCP Tools (19)
+## Available MCP Tools (35)
 
 ### Lifecycle & Local API
 | Tool | Description |
@@ -93,6 +95,26 @@ MaiLogin launches Camoufox (`camoucat`) without `--remote-debugging-port` by def
 | `mailogin_browser_wait_for` | Wait until a CSS selector or visible text appears (up to 30s) |
 | `mailogin_browser_evaluate` | Evaluate JavaScript in the active tab and return JSON-serializable result |
 | `mailogin_browser_screenshot` | Capture a PNG screenshot (return base64 or save to `savePath`) |
+
+### Android Lifecycle & ADB Automation (16 Tools)
+| Tool | Description |
+| :--- | :--- |
+| `mailogin_android_list` | List Android devices from SQLite merged with live ADB running status |
+| `mailogin_android_create` | Create an Android device in SQLite + generate AVD `config.ini` |
+| `mailogin_android_update` | Update name, proxy, RAM/CPU/storage, or randomize identity (`newIdentity`) |
+| `mailogin_android_delete` | Delete a stopped Android device and optionally its AVD folder |
+| `mailogin_android_start` | Start emulator (headless/GUI) or auto-attach if opened from MaiLogin UI |
+| `mailogin_android_stop` | Stop running Android emulator via `adb emu kill` |
+| `mailogin_android_select` | Select active running Android device |
+| `mailogin_android_ui_snapshot` | Dump screen UI tree via `uiautomator` into compact JSON with center `(x, y)` |
+| `mailogin_android_tap` | Tap by `text`, `resourceId`, `contentDesc`, `index`, or `(x, y)` + `longPressMs` |
+| `mailogin_android_swipe` | Swipe by direction (`up`/`down`/`left`/`right`) or coordinates |
+| `mailogin_android_type` | Type ASCII or Unicode/Vietnamese (via ADBKeyboard) into an input field |
+| `mailogin_android_press_key` | Press system key (`HOME`, `BACK`, `ENTER`, `RECENTS`, etc.) |
+| `mailogin_android_wait_for` | Wait until `text`, `resourceId`, or `contentDesc` appears (up to 30s) |
+| `mailogin_android_screenshot` | Capture PNG via `adb screencap` (base64 or `savePath`) |
+| `mailogin_android_app` | `list`, `install` APK, `uninstall`, `open`, `open_url`, `stop`, `clear`, `current` |
+| `mailogin_android_device_control` | `set_proxy`, `clear_proxy`, `set_gps`, `push_file`, `pull_file`, `get_props`, `forward_chrome_cdp`, `shell`, `broadcast_input` |
 
 ---
 

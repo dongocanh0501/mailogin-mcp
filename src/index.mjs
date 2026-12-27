@@ -7,11 +7,13 @@ import { z } from "zod";
 import * as db from "./db.mjs";
 import * as cdp from "./cdp.mjs";
 import * as bidi from "./bidi.mjs";
+import * as android from "./android.mjs";
 
 const API_BASE = process.env.MAILOGIN_API_URL || "http://127.0.0.1:50325";
 
 let selectedProfileId = null;
 const selectedTabByProfile = new Map();
+let selectedAndroidId = null;
 
 async function apiRequest(endpoint, opts = {}) {
   const url = `${API_BASE}${endpoint}`;
@@ -621,6 +623,417 @@ server.tool(
         };
       }
       return okJson(res);
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+// 4. Android Emulator & ADB tools (16 tools)
+async function resolveAndroidTarget(deviceId) {
+  const targetRef = deviceId || selectedAndroidId;
+  if (!targetRef) {
+    throw new Error(
+      "No active Android device selected. Call mailogin_android_start or mailogin_android_select first."
+    );
+  }
+  const device = db.getAndroidDevice(targetRef);
+  const running = await android.listRunningEmulators();
+  const live = running.find((r) => r.avdName === device.avdName);
+  if (!live) {
+    throw new Error(
+      `Android device ${device.name} (${device.avdName}) is not running. Start it with mailogin_android_start.`
+    );
+  }
+  selectedAndroidId = device.id;
+  return { device, serial: live.serial, consolePort: live.consolePort, bootCompleted: live.bootCompleted };
+}
+
+server.tool(
+  "mailogin_android_list",
+  "List all MaiLogin Android devices from SQLite merged with live ADB emulator running status.",
+  {},
+  async () => {
+    try {
+      const [devices, running] = await Promise.all([
+        Promise.resolve(db.listAndroidDevices()),
+        android.listRunningEmulators(),
+      ]);
+      const runningMap = new Map(running.map((r) => [r.avdName, r]));
+      const merged = devices.map((d) => {
+        const live = runningMap.get(d.avdName);
+        return {
+          ...d,
+          running: Boolean(live),
+          adbSerial: live?.serial ?? null,
+          consolePort: live?.consolePort ?? null,
+          bootCompleted: live?.bootCompleted ?? false,
+          selected: d.id === selectedAndroidId,
+        };
+      });
+      return okJson({ count: merged.length, selectedAndroidId, devices: merged });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_create",
+  "Create a new MaiLogin Android device in SQLite and generate its AVD directory and config.ini.",
+  {
+    name: z.string().min(1),
+    presetId: z
+      .enum(["samsung-s24-ultra", "pixel-7a", "pixel-8-pro", "asus-rog-phone-8"])
+      .optional()
+      .default("samsung-s24-ultra"),
+    proxyId: z.string().optional(),
+    ramMb: z.number().int().min(1024).max(16384).optional().default(4096),
+    cpuCores: z.number().int().min(1).max(16).optional().default(4),
+    storageGb: z.number().int().min(4).max(128).optional().default(8),
+    gpuMode: z.enum(["auto", "host", "swiftshader_indirect", "off"]).optional().default("auto"),
+    quickBoot: z.boolean().optional().default(true),
+    locale: z.string().optional().default("en-US"),
+    timezone: z.string().optional(),
+    notes: z.string().optional(),
+  },
+  async (args) => {
+    try {
+      const device = db.createAndroidDevice(args);
+      const avdFiles = android.ensureAvdFiles(device);
+      return okJson({ device, avdFiles });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_update",
+  "Update an Android device's name, proxy, RAM/CPU/storage, notes, or randomize its identity (serialNo, androidId, wifiMac, seed).",
+  {
+    deviceId: z.string().min(1).describe("Device UUID, avdName, or exact name"),
+    name: z.string().min(1).optional(),
+    proxyId: z.string().nullable().optional(),
+    ramMb: z.number().int().min(1024).max(16384).optional(),
+    cpuCores: z.number().int().min(1).max(16).optional(),
+    storageGb: z.number().int().min(4).max(128).optional(),
+    notes: z.string().nullable().optional(),
+    newIdentity: z.boolean().optional(),
+    locale: z.string().optional(),
+    timezone: z.string().nullable().optional(),
+  },
+  async ({ deviceId, ...rest }) => {
+    try {
+      const device = db.getAndroidDevice(deviceId);
+      const updated = db.updateAndroidDevice(device.id, rest);
+      return okJson(updated);
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_delete",
+  "Delete a stopped Android device from SQLite and optionally remove its AVD directory.",
+  {
+    deviceId: z.string().min(1).describe("Device UUID, avdName, or exact name"),
+    removeAvdDir: z.boolean().optional().default(true),
+  },
+  async ({ deviceId, removeAvdDir }) => {
+    try {
+      const device = db.getAndroidDevice(deviceId);
+      const running = await android.listRunningEmulators();
+      if (running.some((r) => r.avdName === device.avdName)) {
+        throw new Error(`Android device ${device.name} is running. Stop it first with mailogin_android_stop.`);
+      }
+      const res = db.deleteAndroidDevice(device.id, removeAvdDir);
+      if (selectedAndroidId === device.id) selectedAndroidId = null;
+      return okJson(res);
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_start",
+  "Start an Android emulator (or attach if already opened from MaiLogin UI), wait for boot, and select it.",
+  {
+    deviceId: z.string().min(1).describe("Device UUID, avdName, or exact name"),
+    headless: z.boolean().optional().default(false),
+    waitBoot: z.boolean().optional().default(true),
+    timeoutMs: z.number().int().min(10000).max(120000).optional().default(75000),
+    select: z.boolean().optional().default(true),
+  },
+  async ({ deviceId, headless, waitBoot, timeoutMs, select }) => {
+    try {
+      const device = db.getAndroidDevice(deviceId);
+      const res = await android.startDevice(device, { headless, waitBoot, timeoutMs });
+      if (select !== false) selectedAndroidId = device.id;
+      return okJson({ selectedAndroidId, ...res });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_stop",
+  "Stop a running Android emulator cleanly via adb emu kill.",
+  {
+    deviceId: z.string().optional().describe("Device UUID, avdName, or exact name (defaults to selected)"),
+  },
+  async ({ deviceId }) => {
+    try {
+      const { device, serial } = await resolveAndroidTarget(deviceId);
+      const res = await android.stopDevice(serial);
+      if (selectedAndroidId === device.id) selectedAndroidId = null;
+      return okJson({ deviceId: device.id, ...res });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_select",
+  "Select a running Android device as the active target for subsequent ADB/UI commands.",
+  {
+    deviceId: z.string().min(1),
+  },
+  async ({ deviceId }) => {
+    try {
+      const target = await resolveAndroidTarget(deviceId);
+      return okJson({ selectedAndroidId, ...target });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_ui_snapshot",
+  "Dump the active Android screen UI hierarchy via uiautomator into compact elements with text, resourceId, contentDesc, and center (x, y).",
+  {
+    deviceId: z.string().optional(),
+    maxElements: z.number().int().min(1).max(200).optional().default(100),
+  },
+  async ({ deviceId, maxElements }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.uiSnapshot(serial, { maxElements }));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_tap",
+  "Tap an Android UI element by text, resourceId, contentDesc, snapshot index, or (x, y) coordinates. Supports longPressMs.",
+  {
+    text: z.string().optional(),
+    resourceId: z.string().optional(),
+    contentDesc: z.string().optional(),
+    index: z.number().int().min(0).optional(),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    longPressMs: z.number().int().min(0).max(10000).optional().default(0),
+    deviceId: z.string().optional(),
+  },
+  async ({ deviceId, ...opts }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.tap(serial, opts));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_swipe",
+  "Swipe on the Android screen by direction ('up', 'down', 'left', 'right') or explicit (x1, y1, x2, y2) coordinates.",
+  {
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    x1: z.number().optional(),
+    y1: z.number().optional(),
+    x2: z.number().optional(),
+    y2: z.number().optional(),
+    durationMs: z.number().int().min(50).max(5000).optional().default(300),
+    deviceId: z.string().optional(),
+  },
+  async ({ deviceId, ...opts }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.swipe(serial, opts));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_type",
+  "Type text into an Android input field (optionally tapping by textSelector/resourceId/index first). Supports Vietnamese/Unicode via ADBKeyboard.",
+  {
+    text: z.string(),
+    textSelector: z.string().optional(),
+    resourceId: z.string().optional(),
+    index: z.number().int().min(0).optional(),
+    clear: z.boolean().optional().default(false),
+    pressEnter: z.boolean().optional().default(false),
+    deviceId: z.string().optional(),
+  },
+  async ({ deviceId, ...opts }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.typeText(serial, opts));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_press_key",
+  "Press an Android system key (HOME, BACK, ENTER, RECENTS, TAB, DEL, VOLUME_UP, VOLUME_DOWN, POWER, etc.).",
+  {
+    key: z.string().min(1),
+    deviceId: z.string().optional(),
+  },
+  async ({ key, deviceId }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.pressKey(serial, key));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_wait_for",
+  "Wait until an element matching text, resourceId, or contentDesc appears on the Android screen (up to 30s).",
+  {
+    text: z.string().optional(),
+    resourceId: z.string().optional(),
+    contentDesc: z.string().optional(),
+    timeoutMs: z.number().int().min(500).max(30000).optional().default(10000),
+    deviceId: z.string().optional(),
+  },
+  async ({ deviceId, ...opts }) => {
+    try {
+      if (!opts.text && !opts.resourceId && !opts.contentDesc) {
+        throw new Error("Provide text, resourceId, or contentDesc");
+      }
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.waitFor(serial, opts));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_screenshot",
+  "Capture a PNG screenshot of the Android screen via adb screencap. Pass savePath to save to disk, or omit for base64.",
+  {
+    savePath: z.string().optional(),
+    deviceId: z.string().optional(),
+  },
+  async ({ savePath, deviceId }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      const res = await android.screenshot(serial, { savePath });
+      if (res.base64) {
+        return {
+          content: [{ type: "image", data: res.base64, mimeType: "image/png" }],
+        };
+      }
+      return okJson(res);
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_app",
+  "Manage apps on the Android device: list, install APK, uninstall, open package, open_url, stop, clear data, or get current foreground app.",
+  {
+    action: z.enum(["list", "install", "uninstall", "open", "open_url", "stop", "clear", "current"]),
+    packageName: z.string().optional(),
+    activity: z.string().optional(),
+    apkPath: z.string().optional(),
+    url: z.string().optional(),
+    deviceId: z.string().optional(),
+  },
+  async ({ deviceId, ...opts }) => {
+    try {
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.appAction(serial, opts));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_device_control",
+  "Advanced Android control: set_proxy, clear_proxy, set_gps, push_file, pull_file, get_props, forward_chrome_cdp, shell, or broadcast_input across multiple devices.",
+  {
+    action: z.enum([
+      "set_proxy",
+      "clear_proxy",
+      "set_gps",
+      "push_file",
+      "pull_file",
+      "get_props",
+      "forward_chrome_cdp",
+      "shell",
+      "broadcast_input",
+    ]),
+    host: z.string().optional(),
+    port: z.number().int().optional(),
+    longitude: z.number().optional(),
+    latitude: z.number().optional(),
+    localPath: z.string().optional(),
+    remotePath: z.string().optional(),
+    localPort: z.number().int().optional(),
+    command: z.string().optional(),
+    broadcastType: z.enum(["tap", "swipe", "type", "key"]).optional(),
+    broadcastPayload: z.record(z.any()).optional(),
+    deviceIds: z.array(z.string()).optional().describe("Target devices for broadcast_input (defaults to all running)"),
+    deviceId: z.string().optional(),
+  },
+  async ({ action, deviceId, deviceIds, broadcastType, broadcastPayload, ...opts }) => {
+    try {
+      if (action === "broadcast_input") {
+        const running = await android.listRunningEmulators();
+        let serials;
+        if (Array.isArray(deviceIds) && deviceIds.length > 0) {
+          serials = deviceIds.map((ref) => {
+            const dev = db.getAndroidDevice(ref);
+            const live = running.find((r) => r.avdName === dev.avdName);
+            if (!live) throw new Error(`Device ${dev.name} is not running`);
+            return live.serial;
+          });
+        } else {
+          serials = running.map((r) => r.serial);
+        }
+        if (serials.length === 0) throw new Error("No running Android devices for broadcast");
+        return okJson(
+          await android.broadcastInput(serials, {
+            type: broadcastType || "key",
+            payload: broadcastPayload || {},
+          })
+        );
+      }
+      const { serial } = await resolveAndroidTarget(deviceId);
+      return okJson(await android.deviceControl(serial, { action, ...opts }));
     } catch (e) {
       return errText(e);
     }

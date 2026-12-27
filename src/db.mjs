@@ -9,6 +9,7 @@ export const DATA_DIR =
   path.join(os.homedir(), ".local", "share", "com.antibrowser.desktop");
 export const DB_PATH = path.join(DATA_DIR, "antibrowser.db");
 export const PROFILES_DIR = path.join(DATA_DIR, "profiles");
+export const ANDROID_AVDS_DIR = path.join(DATA_DIR, "android", "avds");
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 
@@ -319,4 +320,366 @@ export function deleteProfile(profileId, removeDataDir = true) {
     }
   }
   return { deleted: true, profileId, removedDir };
+}
+
+export const ANDROID_PRESETS = {
+  "samsung-s24-ultra": {
+    presetId: "samsung-s24-ultra",
+    brand: "samsung",
+    manufacturer: "samsung",
+    model: "SM-S928B",
+    device: "e3q",
+    productName: "e3qxxx",
+    board: "pineapple",
+    hardware: "qcom",
+    buildFingerprint:
+      "samsung/e3qxxx/e3q:14/UP1A.231005.007/S928BXXU1AXB5:user/release-keys",
+    buildDisplayId: "UP1A.231005.007.S928BXXU1AXB5",
+    securityPatch: "2024-03-01",
+    carrierName: "T-Mobile",
+    mccMnc: "310260",
+    screenWidth: 1080,
+    screenHeight: 2340,
+    dpi: 450,
+  },
+  "pixel-7a": {
+    presetId: "pixel-7a",
+    brand: "google",
+    manufacturer: "Google",
+    model: "Pixel 7a",
+    device: "lynx",
+    productName: "lynx",
+    board: "lynx",
+    hardware: "lynx",
+    buildFingerprint:
+      "google/lynx/lynx:14/AP1A.240305.019.A1/11445699:user/release-keys",
+    buildDisplayId: "AP1A.240305.019.A1",
+    securityPatch: "2024-03-05",
+    carrierName: "T-Mobile",
+    mccMnc: "310260",
+    screenWidth: 1080,
+    screenHeight: 2400,
+    dpi: 420,
+  },
+  "pixel-8-pro": {
+    presetId: "pixel-8-pro",
+    brand: "google",
+    manufacturer: "Google",
+    model: "Pixel 8 Pro",
+    device: "husky",
+    productName: "husky",
+    board: "husky",
+    hardware: "husky",
+    buildFingerprint:
+      "google/husky/husky:14/AP1A.240305.019.A1/11445699:user/release-keys",
+    buildDisplayId: "AP1A.240305.019.A1",
+    securityPatch: "2024-03-05",
+    carrierName: "Verizon",
+    mccMnc: "311480",
+    screenWidth: 1344,
+    screenHeight: 2992,
+    dpi: 489,
+  },
+  "asus-rog-phone-8": {
+    presetId: "asus-rog-phone-8",
+    brand: "asus",
+    manufacturer: "asus",
+    model: "ASUS_AI2401",
+    device: "AI2401",
+    productName: "WW_AI2401",
+    board: "pineapple",
+    hardware: "qcom",
+    buildFingerprint:
+      "asus/WW_AI2401/AI2401:14/UKQ1.231003.002/34.1420.1420.309:user/release-keys",
+    buildDisplayId: "UKQ1.231003.002.34.1420.1420.309",
+    securityPatch: "2024-03-01",
+    carrierName: "AT&T",
+    mccMnc: "310410",
+    screenWidth: 1080,
+    screenHeight: 2400,
+    dpi: 395,
+  },
+};
+
+function randomSerialNo() {
+  const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  let out = "";
+  for (let i = 0; i < 12; i++) {
+    out += chars[crypto.randomInt(0, chars.length)];
+  }
+  return out;
+}
+
+function randomAndroidId() {
+  return crypto.randomBytes(8).toString("hex");
+}
+
+function randomWifiMac() {
+  const bytes = crypto.randomBytes(6);
+  bytes[0] = (bytes[0] & 0xfc) | 0x02;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(":");
+}
+
+function randomAndroidSeed() {
+  return crypto.randomInt(1000000000, 281474976710655);
+}
+
+export function buildAndroidFingerprint(opts = {}) {
+  const presetKey = opts.presetId || "samsung-s24-ultra";
+  const base = ANDROID_PRESETS[presetKey] || ANDROID_PRESETS["samsung-s24-ultra"];
+  return {
+    presetId: base.presetId,
+    seed: Number.isInteger(opts.seed) ? opts.seed : randomAndroidSeed(),
+    brand: opts.brand || base.brand,
+    manufacturer: opts.manufacturer || base.manufacturer,
+    model: opts.model || base.model,
+    device: opts.device || base.device,
+    productName: opts.productName || base.productName,
+    board: opts.board || base.board,
+    hardware: opts.hardware || base.hardware,
+    buildFingerprint: opts.buildFingerprint || base.buildFingerprint,
+    buildDisplayId: opts.buildDisplayId || base.buildDisplayId,
+    securityPatch: opts.securityPatch || base.securityPatch,
+    serialNo: opts.serialNo || randomSerialNo(),
+    androidId: opts.androidId || randomAndroidId(),
+    wifiMac: opts.wifiMac || randomWifiMac(),
+    carrierName: opts.carrierName || base.carrierName,
+    mccMnc: opts.mccMnc || base.mccMnc,
+    screenWidth: opts.screenWidth ?? base.screenWidth,
+    screenHeight: opts.screenHeight ?? base.screenHeight,
+    dpi: opts.dpi ?? base.dpi,
+    locale: opts.locale || "en-US",
+    timezone: opts.timezone ?? null,
+  };
+}
+
+function parseAndroidRow(r) {
+  let fp = {};
+  try {
+    fp = JSON.parse(r.fingerprint_json || "{}");
+  } catch {
+    fp = {};
+  }
+  return {
+    id: r.id,
+    seqId: r.seq_id,
+    name: r.name,
+    notes: r.notes,
+    proxyId: r.proxy_id,
+    avdName: r.avd_name,
+    avdDir: r.avd_dir,
+    systemImageId: r.system_image_id,
+    ramMb: r.ram_mb,
+    cpuCores: r.cpu_cores,
+    storageGb: r.storage_gb,
+    gpuMode: r.gpu_mode,
+    quickBoot: Boolean(r.quick_boot),
+    fingerprint: fp,
+    lastOpenedAt: r.last_opened_at,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function listAndroidDevices() {
+  const db = openDb(true);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT * FROM android_devices ORDER BY seq_id ASC, created_at ASC`
+      )
+      .all();
+    return rows.map(parseAndroidRow);
+  } finally {
+    db.close();
+  }
+}
+
+export function getAndroidDevice(idOrName) {
+  const all = listAndroidDevices();
+  const byId = all.find((d) => d.id === idOrName);
+  if (byId) return byId;
+  const byAvd = all.find((d) => d.avdName === idOrName);
+  if (byAvd) return byAvd;
+  const byName = all.filter((d) => d.name === idOrName);
+  if (byName.length === 1) return byName[0];
+  if (byName.length > 1) {
+    throw new Error(`Multiple Android devices named "${idOrName}"; pass exact UUID or avdName.`);
+  }
+  throw new Error(`Android device not found: ${idOrName}`);
+}
+
+export function createAndroidDevice(opts) {
+  const name = (opts.name || "").trim();
+  if (!name) throw new Error("Android device name is required");
+
+  const id = crypto.randomUUID();
+  const avdName = `mailogin_${id.replace(/-/g, "").slice(0, 10)}`;
+  const avdDir = path.join(ANDROID_AVDS_DIR, `${avdName}.avd`);
+  const now = new Date().toISOString();
+  const fp = buildAndroidFingerprint(opts);
+
+  fs.mkdirSync(avdDir, { recursive: true });
+
+  const db = openDb(false);
+  try {
+    if (opts.proxyId) {
+      assertSafeId(opts.proxyId, "proxyId");
+      const exists = db
+        .prepare("SELECT id FROM proxies WHERE id = ?")
+        .get(opts.proxyId);
+      if (!exists) throw new Error(`Proxy not found: ${opts.proxyId}`);
+    }
+
+    db.exec("BEGIN IMMEDIATE;");
+    const row = db
+      .prepare("SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM android_devices")
+      .get();
+    const seqId = Number(row?.max_seq || 0) + 1;
+
+    db.prepare(
+      `INSERT INTO android_devices (
+        id, seq_id, name, notes, proxy_id, avd_name, avd_dir, system_image_id,
+        fingerprint_json, ram_mb, cpu_cores, storage_gb, gpu_mode, quick_boot,
+        last_opened_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+    ).run(
+      id,
+      seqId,
+      name,
+      opts.notes ?? null,
+      opts.proxyId ?? null,
+      avdName,
+      avdDir,
+      opts.systemImageId ?? null,
+      JSON.stringify(fp),
+      opts.ramMb ?? 4096,
+      opts.cpuCores ?? 4,
+      opts.storageGb ?? 8,
+      opts.gpuMode || "auto",
+      opts.quickBoot === false ? 0 : 1,
+      now,
+      now
+    );
+    db.exec("COMMIT;");
+
+    return getAndroidDevice(id);
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // ignore
+    }
+    throw err;
+  } finally {
+    db.close();
+  }
+}
+
+export function updateAndroidDevice(deviceId, opts = {}) {
+  assertSafeId(deviceId, "deviceId");
+  const db = openDb(false);
+  try {
+    const existing = db
+      .prepare("SELECT * FROM android_devices WHERE id = ?")
+      .get(deviceId);
+    if (!existing) throw new Error(`Android device not found: ${deviceId}`);
+
+    if (opts.proxyId !== undefined && opts.proxyId !== null) {
+      assertSafeId(opts.proxyId, "proxyId");
+      const p = db
+        .prepare("SELECT id FROM proxies WHERE id = ?")
+        .get(opts.proxyId);
+      if (!p) throw new Error(`Proxy not found: ${opts.proxyId}`);
+    }
+
+    let fp = {};
+    try {
+      fp = JSON.parse(existing.fingerprint_json || "{}");
+    } catch {
+      fp = buildAndroidFingerprint();
+    }
+
+    if (opts.newIdentity) {
+      fp.seed = randomAndroidSeed();
+      fp.serialNo = randomSerialNo();
+      fp.androidId = randomAndroidId();
+      fp.wifiMac = randomWifiMac();
+    }
+    if (opts.locale) fp.locale = opts.locale;
+    if (opts.timezone !== undefined) fp.timezone = opts.timezone;
+
+    const nextName =
+      opts.name !== undefined ? String(opts.name).trim() : existing.name;
+    if (!nextName) throw new Error("Device name cannot be empty");
+
+    const nextNotes = opts.notes !== undefined ? opts.notes : existing.notes;
+    const nextProxy = opts.proxyId !== undefined ? opts.proxyId : existing.proxy_id;
+    const nextRam = opts.ramMb ?? existing.ram_mb;
+    const nextCpu = opts.cpuCores ?? existing.cpu_cores;
+    const nextStorage = opts.storageGb ?? existing.storage_gb;
+    const nextGpu = opts.gpuMode || existing.gpu_mode;
+    const nextQuickBoot =
+      opts.quickBoot !== undefined ? (opts.quickBoot ? 1 : 0) : existing.quick_boot;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE android_devices
+       SET name = ?, notes = ?, proxy_id = ?, fingerprint_json = ?,
+           ram_mb = ?, cpu_cores = ?, storage_gb = ?, gpu_mode = ?, quick_boot = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(
+      nextName,
+      nextNotes,
+      nextProxy,
+      JSON.stringify(fp),
+      nextRam,
+      nextCpu,
+      nextStorage,
+      nextGpu,
+      nextQuickBoot,
+      now,
+      deviceId
+    );
+
+    return getAndroidDevice(deviceId);
+  } finally {
+    db.close();
+  }
+}
+
+export function deleteAndroidDevice(deviceId, removeAvdDir = true) {
+  assertSafeId(deviceId, "deviceId");
+  const db = openDb(false);
+  let avdDir = null;
+  let avdName = null;
+  try {
+    const existing = db
+      .prepare("SELECT id, avd_name, avd_dir FROM android_devices WHERE id = ?")
+      .get(deviceId);
+    if (!existing) throw new Error(`Android device not found: ${deviceId}`);
+    avdDir = existing.avd_dir;
+    avdName = existing.avd_name;
+    db.prepare("DELETE FROM android_devices WHERE id = ?").run(deviceId);
+  } finally {
+    db.close();
+  }
+
+  let removedDir = false;
+  if (removeAvdDir && avdDir) {
+    const resolvedBase = path.resolve(ANDROID_AVDS_DIR) + path.sep;
+    const resolvedTarget = path.resolve(avdDir);
+    if (resolvedTarget.startsWith(resolvedBase) && fs.existsSync(resolvedTarget)) {
+      fs.rmSync(resolvedTarget, { recursive: true, force: true });
+      removedDir = true;
+    }
+    if (avdName) {
+      const iniPath = path.resolve(ANDROID_AVDS_DIR, `${avdName}.ini`);
+      if (iniPath.startsWith(resolvedBase) && fs.existsSync(iniPath)) {
+        fs.unlinkSync(iniPath);
+      }
+    }
+  }
+  return { deleted: true, deviceId, avdName, removedDir };
 }

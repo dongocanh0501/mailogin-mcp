@@ -8,18 +8,28 @@ import { ANDROID_AVDS_DIR } from "./db.mjs";
 
 const execFileAsync = promisify(execFile);
 
+const isWin = process.platform === "win32";
 export const ANDROID_HOME =
   process.env.ANDROID_HOME ||
   process.env.ANDROID_SDK_ROOT ||
-  path.join(os.homedir(), "Android", "Sdk");
+  (isWin
+    ? path.join(
+        process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+        "Android",
+        "Sdk"
+      )
+    : path.join(os.homedir(), "Android", "Sdk"));
+const adbCandidate = path.join(
+  ANDROID_HOME,
+  "platform-tools",
+  isWin ? "adb.exe" : "adb"
+);
 export const ADB_BIN =
   process.env.MAILOGIN_ADB_BIN ||
-  (fs.existsSync(path.join(ANDROID_HOME, "platform-tools", "adb"))
-    ? path.join(ANDROID_HOME, "platform-tools", "adb")
-    : "adb");
+  (fs.existsSync(adbCandidate) ? adbCandidate : isWin ? "adb.exe" : "adb");
 export const EMU_BIN =
   process.env.MAILOGIN_EMU_BIN ||
-  path.join(ANDROID_HOME, "emulator", "emulator");
+  path.join(ANDROID_HOME, "emulator", isWin ? "emulator.exe" : "emulator");
 
 function assertBinary(binPath, label) {
   if (binPath.includes(path.sep) && !fs.existsSync(binPath)) {
@@ -204,7 +214,7 @@ export async function listRunningEmulators() {
 
 export async function startDevice(
   device,
-  { headless = false, waitBoot = true, timeoutMs = 75000 } = {}
+  { headless = false, waitBoot = true, timeoutMs = 75000, proxy = null } = {}
 ) {
   const existing = (await listRunningEmulators()).find(
     (r) => r.avdName === device.avdName
@@ -279,6 +289,33 @@ export async function startDevice(
     }
   }
 
+  let proxyApplied = null;
+  if (bootCompleted && proxy && proxy.host && proxy.port) {
+    const proto = String(proxy.protocol || "http").toLowerCase();
+    if (proto === "http" || proto === "https") {
+      try {
+        await runAdb(
+          ["shell", "settings", "put", "global", "http_proxy", `${proxy.host}:${proxy.port}`],
+          { serial, timeoutMs: 8000 }
+        );
+        proxyApplied = {
+          applied: true,
+          value: `${proxy.host}:${proxy.port}`,
+          note: proxy.username
+            ? "Authenticated proxy set via global http_proxy; Android system dialog or app-level auth may be required."
+            : null,
+        };
+      } catch (err) {
+        proxyApplied = { applied: false, error: err.message };
+      }
+    } else {
+      proxyApplied = {
+        applied: false,
+        note: `Protocol '${proto}' cannot be applied via Android global http_proxy; configure it inside the device/VPN app.`,
+      };
+    }
+  }
+
   return {
     ok: true,
     alreadyRunning: false,
@@ -290,12 +327,31 @@ export async function startDevice(
     consolePort: port,
     headless,
     bootCompleted,
+    proxyApplied,
   };
 }
 
-export async function stopDevice(serial) {
+export async function stopDevice(serial, { waitExitMs = 20000 } = {}) {
   await runAdb(["emu", "kill"], { serial, timeoutMs: 8000 });
-  return { ok: true, stopped: serial };
+  let fullyExited = false;
+  const deadline = Date.now() + Math.max(2000, waitExitMs);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const { stdout } = await runAdb(["devices"], { timeoutMs: 4000 });
+      const stillPresent = stdout
+        .split(/\r?\n/)
+        .slice(1)
+        .some((line) => line.trim().startsWith(`${serial}\t`) || line.trim().startsWith(`${serial} `));
+      if (!stillPresent) {
+        fullyExited = true;
+        break;
+      }
+    } catch {
+      // retry
+    }
+  }
+  return { ok: true, stopped: serial, fullyExited };
 }
 
 export async function getCurrentApp(serial) {
@@ -318,7 +374,7 @@ function decodeXmlEntities(s) {
     .replace(/&amp;/g, "&");
 }
 
-function parseUiXml(xml, maxElements = 100) {
+function parseUiXml(xml, maxElements = 100, interactiveOnly = true) {
   const elements = [];
   const nodeRe = /<node\s+([^>]+?)\/?>/g;
   const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
@@ -349,11 +405,16 @@ function parseUiXml(xml, maxElements = 100) {
     const editable = (attrs.class || "").includes("EditText");
     const focused = attrs.focused === "true";
 
-    if (!text && !contentDesc && !resourceId && !clickable && !scrollable && !editable) {
+    if (interactiveOnly) {
+      if (!text && !contentDesc && !clickable && !scrollable && !editable) {
+        continue;
+      }
+    } else if (!text && !contentDesc && !resourceId && !clickable && !scrollable && !editable) {
       continue;
     }
 
     elements.push({
+      ref: `a${elements.length + 1}`,
       index: elements.length,
       className: (attrs.class || "").split(".").pop() || attrs.class,
       text: text || undefined,
@@ -372,20 +433,44 @@ function parseUiXml(xml, maxElements = 100) {
   return elements;
 }
 
-export async function uiSnapshot(serial, { maxElements = 100 } = {}) {
+export async function uiSnapshot(
+  serial,
+  { maxElements = 100, interactiveOnly = true } = {}
+) {
   const dumpPath = "/sdcard/window_dump.xml";
-  await runAdb(["shell", "uiautomator", "dump", dumpPath], {
-    serial,
-    timeoutMs: 12000,
-  });
-  const [{ stdout: xml }, currentApp] = await Promise.all([
-    runAdb(["exec-out", "cat", dumpPath], { serial, timeoutMs: 8000 }),
-    getCurrentApp(serial),
-  ]);
-  const elements = parseUiXml(xml, maxElements);
+  let lastErr = null;
+  let xml = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await runAdb(["shell", "uiautomator", "dump", dumpPath], {
+        serial,
+        timeoutMs: 12000,
+      });
+      const res = await runAdb(["exec-out", "cat", dumpPath], {
+        serial,
+        timeoutMs: 8000,
+      });
+      if (res.stdout && res.stdout.includes("<hierarchy")) {
+        xml = res.stdout;
+        break;
+      }
+      lastErr = new Error("Empty or invalid uiautomator XML output");
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  if (!xml) {
+    throw lastErr || new Error("Failed to dump Android UI hierarchy");
+  }
+  const currentApp = await getCurrentApp(serial);
+  const elements = parseUiXml(xml, maxElements, interactiveOnly);
   return {
     serial,
     currentApp,
+    interactiveOnly,
     elementCount: elements.length,
     elements,
   };
@@ -780,4 +865,41 @@ export async function broadcastInput(serials, { type, payload = {} }) {
     })
   );
   return { count: results.length, results };
+}
+
+export async function getAndroidDoctorInfo() {
+  const sysRoot = path.join(ANDROID_HOME, "system-images");
+  const systemImages = [];
+  if (fs.existsSync(sysRoot)) {
+    for (const api of fs.readdirSync(sysRoot)) {
+      const apiDir = path.join(sysRoot, api);
+      if (!fs.statSync(apiDir).isDirectory()) continue;
+      for (const tag of fs.readdirSync(apiDir)) {
+        const tagDir = path.join(apiDir, tag);
+        if (!fs.statSync(tagDir).isDirectory()) continue;
+        for (const abi of fs.readdirSync(tagDir)) {
+          const abiDir = path.join(tagDir, abi);
+          if (!fs.statSync(abiDir).isDirectory()) continue;
+          systemImages.push(`${api}/${tag}/${abi}`);
+        }
+      }
+    }
+  }
+  const running = await listRunningEmulators();
+  const adbKeyboardBySerial = {};
+  for (const r of running) {
+    adbKeyboardBySerial[r.serial] = await hasAdbKeyboard(r.serial);
+  }
+  return {
+    androidHome: ANDROID_HOME,
+    androidHomeExists: fs.existsSync(ANDROID_HOME),
+    adbBin: ADB_BIN,
+    adbExists: ADB_BIN.includes(path.sep) ? fs.existsSync(ADB_BIN) : null,
+    emuBin: EMU_BIN,
+    emuExists: EMU_BIN.includes(path.sep) ? fs.existsSync(EMU_BIN) : null,
+    avdsDir: ANDROID_AVDS_DIR,
+    systemImages,
+    runningEmulators: running,
+    adbKeyboardBySerial,
+  };
 }

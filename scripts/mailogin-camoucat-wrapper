@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+
+unset LD_LIBRARY_PATH || true
+CAMOUCAT_BIN="${CAMOUCAT_BIN:-$HOME/.cache/camoufox/camoucat}"
+
+PROFILE_DIR=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    -profile|--profile)
+      if (( i + 1 < ${#args[@]} )); then
+        PROFILE_DIR="${args[$((i + 1))]}"
+      fi
+      break
+      ;;
+    --profile=*)
+      PROFILE_DIR="${args[$i]#--profile=}"
+      break
+      ;;
+  esac
+done
+
+if [[ -z "$PROFILE_DIR" || ! -d "$PROFILE_DIR" ]]; then
+  exec "$CAMOUCAT_BIN" "$@"
+fi
+
+PORT=""
+for ((n = 0; n < 25; n++)); do
+  CANDIDATE=$((45100 + RANDOM % 4800))
+  if ! (echo >/dev/tcp/127.0.0.1/"$CANDIDATE") 2>/dev/null; then
+    PORT="$CANDIDATE"
+    break
+  fi
+done
+
+if [[ -z "$PORT" ]]; then
+  exec "$CAMOUCAT_BIN" "$@"
+fi
+
+printf '{"port":%s,"pid":%s,"wsUrl":"ws://127.0.0.1:%s/session"}\n' \
+  "$PORT" "$$" "$PORT" > "$PROFILE_DIR/.mailogin-bidi.json"
+
+exec "$CAMOUCAT_BIN" --remote-debugging-port="$PORT" "$@"

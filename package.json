@@ -1,0 +1,17 @@
+{
+  "name": "mailogin-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for MaiLogin antidetect browser (Chromium C++ CDP + Camoufox WebDriver BiDi)",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "mailogin-mcp": "./src/index.mjs"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/index.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  }
+}

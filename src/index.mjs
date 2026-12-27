@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -14,6 +16,128 @@ const API_BASE = process.env.MAILOGIN_API_URL || "http://127.0.0.1:50325";
 let selectedProfileId = null;
 const selectedTabByProfile = new Map();
 let selectedAndroidId = null;
+const browserRefsByKey = new Map();
+const androidRefsByDevice = new Map();
+let uiRefreshSupported = null;
+
+async function notifyUi(scope = "all") {
+  if (uiRefreshSupported === false) return false;
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/ui/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope }),
+      signal: AbortSignal.timeout(1500),
+    });
+    if (res.status === 404 || res.status === 405) {
+      uiRefreshSupported = false;
+      return false;
+    }
+    if (res.ok) {
+      uiRefreshSupported = true;
+      return true;
+    }
+  } catch {
+    // best-effort; never fail writes
+  }
+  return false;
+}
+
+function storeBrowserRefs(profileId, targetId, elements) {
+  const map = new Map();
+  for (const el of elements || []) {
+    if (el.ref) {
+      map.set(el.ref, { selector: el.selector, x: el.x, y: el.y, tag: el.tag });
+    }
+  }
+  browserRefsByKey.set(`${profileId}:${targetId}`, map);
+}
+
+function resolveBrowserRef(profileId, targetId, ref) {
+  const map = browserRefsByKey.get(`${profileId}:${targetId}`);
+  const entry = map?.get(ref);
+  if (!entry) {
+    throw new Error(
+      `Unknown browser ref "${ref}". Call mailogin_browser_snapshot first to refresh refs.`
+    );
+  }
+  return entry;
+}
+
+function storeAndroidRefs(deviceId, elements) {
+  const map = new Map();
+  for (const el of elements || []) {
+    if (el.ref) {
+      map.set(el.ref, {
+        x: el.x,
+        y: el.y,
+        text: el.text,
+        resourceId: el.resourceId,
+        contentDesc: el.contentDesc,
+      });
+    }
+  }
+  androidRefsByDevice.set(deviceId, map);
+}
+
+function resolveAndroidRef(deviceId, ref) {
+  const map = androidRefsByDevice.get(deviceId);
+  const entry = map?.get(ref);
+  if (!entry) {
+    throw new Error(
+      `Unknown Android ref "${ref}". Call mailogin_android_ui_snapshot first to refresh refs.`
+    );
+  }
+  return entry;
+}
+
+function tcpPing(host, port, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (ok, errMsg = null) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve({ ok, latencyMs: Date.now() - start, error: errMsg });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false, "Connection timed out"));
+    socket.once("error", (err) => finish(false, err.message));
+    socket.connect(port, host);
+  });
+}
+
+function fetchViaHttpProxy(host, port, targetUrl, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host,
+        port,
+        method: "GET",
+        path: targetUrl,
+        timeout: timeoutMs,
+        headers: { Host: new URL(targetUrl).host },
+      },
+      (res) => {
+        let body = "";
+        res.on("data", (chunk) => { body += chunk.toString(); });
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(body));
+          } catch {
+            reject(new Error(`Non-JSON proxy response (HTTP ${res.statusCode})`));
+          }
+        });
+      }
+    );
+    req.on("timeout", () => { req.destroy(new Error("Proxy HTTP timeout")); });
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 async function apiRequest(endpoint, opts = {}) {
   const url = `${API_BASE}${endpoint}`;
@@ -152,7 +276,68 @@ server.tool(
   async () => {
     try {
       const status = await apiRequest("/api/v1/status");
-      return okJson({ ...status, selectedProfileId });
+      return okJson({ ...status, selectedProfileId, selectedAndroidId });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_doctor",
+  "Run a comprehensive health check of Node.js, MaiLogin Local API, SQLite DB, settings, Chromium/Camoufox binaries, Android SDK/ADB/Emulator, system images, and ADBKeyboard.",
+  {},
+  async () => {
+    try {
+      let apiStatus = null;
+      let apiError = null;
+      try {
+        apiStatus = await apiRequest("/api/v1/status");
+      } catch (e) {
+        apiError = e.message;
+      }
+
+      const dbExists = fs.existsSync(db.DB_PATH);
+      let settings = {};
+      if (dbExists) {
+        try {
+          settings = db.getSettings();
+        } catch {
+          settings = {};
+        }
+      }
+
+      const chromePath = settings.default_browser_path || null;
+      const firefoxPath = settings.firefox_browser_path || null;
+      const androidInfo = await android.getAndroidDoctorInfo().catch((e) => ({ error: e.message }));
+
+      const wrapperScript =
+        process.platform === "win32"
+          ? path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "scripts", "mailogin-camoucat-wrapper.cmd")
+          : path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "scripts", "mailogin-camoucat-wrapper");
+
+      return okJson({
+        platform: process.platform,
+        nodeVersion: process.version,
+        dataDir: db.DATA_DIR,
+        dbPath: db.DB_PATH,
+        dbExists,
+        localApi: apiStatus ? { ok: true, ...apiStatus, uiRefreshSupported } : { ok: false, url: API_BASE, error: apiError },
+        settings: {
+          local_api_enabled: settings.local_api_enabled ?? null,
+          local_api_port: settings.local_api_port ?? null,
+          auto_cdp_on_launch: settings.auto_cdp_on_launch ?? null,
+          default_browser_path: chromePath,
+          firefox_browser_path: firefoxPath,
+        },
+        browsers: {
+          chromiumExists: chromePath ? fs.existsSync(chromePath) : false,
+          camoufoxExists: firefoxPath ? fs.existsSync(firefoxPath) : false,
+          camoufoxWrapperPath: wrapperScript,
+          camoufoxWrapperExists: fs.existsSync(wrapperScript),
+        },
+        android: androidInfo,
+      });
     } catch (e) {
       return errText(e);
     }
@@ -251,6 +436,12 @@ server.tool(
       if (bidiInfo?.wsUrl) {
         await bidi.closeSession(bidiInfo.wsUrl).catch(() => {});
       }
+      const { running } = await apiRequest("/api/v1/running").catch(() => ({ running: [] }));
+      const liveEntry = (running || []).find((r) => r.id === pid || r.profileId === pid);
+      const liveCdpUrl = liveEntry?.cdpUrl || (liveEntry?.cdpPort ? `http://127.0.0.1:${liveEntry.cdpPort}` : null);
+      if (liveCdpUrl) {
+        cdp.closeSessionsForBaseUrl(liveCdpUrl);
+      }
       const res = await apiRequest(
         `/api/v1/profiles/${encodeURIComponent(pid)}/stop`,
         { method: "POST" }
@@ -263,6 +454,9 @@ server.tool(
       }
       if (selectedProfileId === pid) selectedProfileId = null;
       selectedTabByProfile.delete(pid);
+      for (const k of Array.from(browserRefsByKey.keys())) {
+        if (k.startsWith(`${pid}:`)) browserRefsByKey.delete(k);
+      }
       return okJson(res);
     } catch (e) {
       return errText(e);
@@ -306,12 +500,134 @@ server.tool(
 );
 
 server.tool(
+  "mailogin_proxy_create",
+  "Create a proxy entry in MaiLogin SQLite (unauthenticated/IP-whitelisted; password-protected proxies must be added in MaiLogin UI).",
+  {
+    name: z.string().min(1),
+    protocol: z.enum(["http", "https", "socks5"]).optional().default("http"),
+    host: z.string().min(1),
+    port: z.number().int().min(1).max(65535),
+    username: z.string().nullable().optional(),
+    password: z.string().optional().describe("Not supported via SQLite; omit for unauthenticated proxies"),
+    enabled: z.boolean().optional().default(true),
+  },
+  async (args) => {
+    try {
+      const created = db.createProxy(args);
+      const uiNotified = await notifyUi("proxies");
+      return okJson({ proxy: created, uiNotified });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_proxy_update",
+  "Update a proxy's name, protocol, host, port, username, or enabled flag in MaiLogin SQLite.",
+  {
+    proxyId: z.string().min(1),
+    name: z.string().min(1).optional(),
+    protocol: z.enum(["http", "https", "socks5"]).optional(),
+    host: z.string().min(1).optional(),
+    port: z.number().int().min(1).max(65535).optional(),
+    username: z.string().nullable().optional(),
+    enabled: z.boolean().optional(),
+  },
+  async ({ proxyId, ...rest }) => {
+    try {
+      const updated = db.updateProxy(proxyId, rest);
+      const uiNotified = await notifyUi("proxies");
+      return okJson({ proxy: updated, uiNotified });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_proxy_delete",
+  "Delete an unassigned proxy from MaiLogin SQLite.",
+  {
+    proxyId: z.string().min(1),
+  },
+  async ({ proxyId }) => {
+    try {
+      const res = db.deleteProxy(proxyId);
+      const uiNotified = await notifyUi("proxies");
+      return okJson({ ...res, uiNotified });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_proxy_check",
+  "Check TCP reachability, latency, and (for unauthenticated HTTP proxies) exit IP/geo metadata, saving results to MaiLogin SQLite.",
+  {
+    proxyId: z.string().min(1),
+    timeoutMs: z.number().int().min(1000).max(15000).optional().default(5000),
+  },
+  async ({ proxyId, timeoutMs }) => {
+    try {
+      const proxy = db.getProxyById(proxyId);
+      if (!proxy) throw new Error(`Proxy not found: ${proxyId}`);
+      const ping = await tcpPing(proxy.host, proxy.port, timeoutMs);
+      let checkData = {
+        status: ping.ok ? "alive" : "dead",
+        latencyMs: ping.latencyMs,
+      };
+      let geoError = null;
+      if (ping.ok && proxy.protocol === "http" && !proxy.username) {
+        try {
+          const geo = await fetchViaHttpProxy(
+            proxy.host,
+            proxy.port,
+            "http://ip-api.com/json/?fields=status,country,countryCode,city,timezone,isp,query",
+            timeoutMs
+          );
+          if (geo && geo.status === "success") {
+            checkData = {
+              status: "alive",
+              latencyMs: ping.latencyMs,
+              exitIp: geo.query || null,
+              country: geo.country || null,
+              countryCode: geo.countryCode || null,
+              city: geo.city || null,
+              timezone: geo.timezone || null,
+              isp: geo.isp || null,
+            };
+          }
+        } catch (err) {
+          geoError = err.message;
+        }
+      }
+      const updated = db.updateProxyCheckResult(proxyId, checkData);
+      await notifyUi("proxies");
+      return okJson({ proxy: updated, tcpOk: ping.ok, tcpError: ping.error, geoError });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
   "mailogin_profile_create",
   "Create a new MaiLogin profile directly in SQLite with a valid randomized fingerprint_json (defaults to Chromium C++ for CDP automation).",
   {
     name: z.string().min(1).describe("Profile display name"),
     browserEngine: z.enum(["chromium", "firefox"]).optional().default("chromium"),
-    os: z.enum(["linux", "windows", "macos"]).optional().default("linux"),
+    os: z
+      .enum(["linux", "windows", "macos"])
+      .optional()
+      .default(
+        process.platform === "win32"
+          ? "windows"
+          : process.platform === "darwin"
+            ? "macos"
+            : "linux"
+      ),
     proxyId: z.string().optional().describe("Existing proxy ID from mailogin_proxies_list"),
     startupUrl: z.string().optional().describe("Initial URL to open on launch"),
     language: z.string().optional().default("en-US"),
@@ -324,7 +640,8 @@ server.tool(
   async (args) => {
     try {
       const created = db.createProfile(args);
-      return okJson(created);
+      const uiNotified = await notifyUi("profiles");
+      return okJson({ ...created, uiNotified });
     } catch (e) {
       return errText(e);
     }
@@ -349,7 +666,8 @@ server.tool(
     try {
       const pid = await resolveProfileId(profileId);
       const updated = db.updateProfile(pid, rest);
-      return okJson(updated);
+      const uiNotified = await notifyUi("profiles");
+      return okJson({ ...updated, uiNotified });
     } catch (e) {
       return errText(e);
     }
@@ -373,7 +691,11 @@ server.tool(
       const res = db.deleteProfile(pid, removeDataDir);
       if (selectedProfileId === pid) selectedProfileId = null;
       selectedTabByProfile.delete(pid);
-      return okJson(res);
+      for (const k of Array.from(browserRefsByKey.keys())) {
+        if (k.startsWith(`${pid}:`)) browserRefsByKey.delete(k);
+      }
+      const uiNotified = await notifyUi("profiles");
+      return okJson({ ...res, uiNotified });
     } catch (e) {
       return errText(e);
     }
@@ -428,8 +750,12 @@ server.tool(
         });
       }
       if (driver === "bidi") await bidi.closeTab(wsUrl, target.id);
-      else await cdp.closeTab(cdpUrl, target.id);
+      else {
+        cdp.closeSession(target.webSocketDebuggerUrl);
+        await cdp.closeTab(cdpUrl, target.id);
+      }
       if (selectedTabByProfile.get(pid) === target.id) selectedTabByProfile.delete(pid);
+      browserRefsByKey.delete(`${pid}:${target.id}`);
       return okJson({ driver, profileId: pid, closedTab: target.id });
     } catch (e) {
       return errText(e);
@@ -462,7 +788,7 @@ server.tool(
 
 server.tool(
   "mailogin_browser_snapshot",
-  "Capture a compact DOM snapshot (title, URL, visible text excerpt, and interactive elements with CSS selectors and coordinates).",
+  "Capture a compact DOM snapshot (title, URL, visible text excerpt, and interactive elements with short refs like e1/e2, CSS selectors, and coordinates).",
   {
     profileId: z.string().optional(),
     tabIndex: z.number().int().min(0).optional(),
@@ -471,11 +797,12 @@ server.tool(
   },
   async ({ profileId, tabIndex, maxElements, maxTextChars }) => {
     try {
-      const { driver, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      const { driver, profileId: pid, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
       const snap =
         driver === "bidi"
           ? await bidi.snapshot(wsUrl, target.id, maxElements, maxTextChars)
           : await cdp.snapshot(target.webSocketDebuggerUrl, maxElements, maxTextChars);
+      storeBrowserRefs(pid, target.id, snap.elements);
       return okJson(snap);
     } catch (e) {
       return errText(e);
@@ -485,22 +812,32 @@ server.tool(
 
 server.tool(
   "mailogin_browser_click",
-  "Click an element by CSS selector or viewport (x, y) coordinates via real browser input events.",
+  "Click an element by short snapshot ref (e.g. 'e1'), CSS selector, or viewport (x, y) coordinates via real browser input events.",
   {
+    ref: z.string().optional().describe("Short element ref from mailogin_browser_snapshot (e.g. 'e1')"),
     selector: z.string().optional(),
     x: z.number().optional(),
     y: z.number().optional(),
     profileId: z.string().optional(),
     tabIndex: z.number().int().min(0).optional(),
   },
-  async ({ selector, x, y, profileId, tabIndex }) => {
+  async ({ ref, selector, x, y, profileId, tabIndex }) => {
     try {
-      const { driver, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      const { driver, profileId: pid, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      let sel = selector;
+      let cx = x;
+      let cy = y;
+      if (ref) {
+        const mapped = resolveBrowserRef(pid, target.id, ref);
+        sel = mapped.selector;
+        if (cx === undefined) cx = mapped.x;
+        if (cy === undefined) cy = mapped.y;
+      }
       const res =
         driver === "bidi"
-          ? await bidi.click(wsUrl, target.id, { selector, x, y })
-          : await cdp.click(target.webSocketDebuggerUrl, { selector, x, y });
-      return okJson(res);
+          ? await bidi.click(wsUrl, target.id, { selector: sel, x: cx, y: cy })
+          : await cdp.click(target.webSocketDebuggerUrl, { selector: sel, x: cx, y: cy });
+      return okJson({ ...res, ref: ref || null });
     } catch (e) {
       return errText(e);
     }
@@ -509,23 +846,29 @@ server.tool(
 
 server.tool(
   "mailogin_browser_type",
-  "Focus an input/textarea by CSS selector, optionally clear it, type text, and optionally press Enter.",
+  "Focus an input/textarea by short snapshot ref (e.g. 'e1') or CSS selector, optionally clear it, type text, and optionally press Enter.",
   {
-    selector: z.string().min(1),
+    ref: z.string().optional().describe("Short element ref from mailogin_browser_snapshot (e.g. 'e1')"),
+    selector: z.string().optional(),
     text: z.string(),
     clear: z.boolean().optional().default(true),
     pressEnter: z.boolean().optional().default(false),
     profileId: z.string().optional(),
     tabIndex: z.number().int().min(0).optional(),
   },
-  async ({ selector, text, clear, pressEnter, profileId, tabIndex }) => {
+  async ({ ref, selector, text, clear, pressEnter, profileId, tabIndex }) => {
     try {
-      const { driver, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      const { driver, profileId: pid, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      let sel = selector;
+      if (ref) {
+        sel = resolveBrowserRef(pid, target.id, ref).selector;
+      }
+      if (!sel) throw new Error("Provide either ref or selector");
       const res =
         driver === "bidi"
-          ? await bidi.typeText(wsUrl, target.id, { selector, text, clear, pressEnter })
-          : await cdp.typeText(target.webSocketDebuggerUrl, { selector, text, clear, pressEnter });
-      return okJson(res);
+          ? await bidi.typeText(wsUrl, target.id, { selector: sel, text, clear, pressEnter })
+          : await cdp.typeText(target.webSocketDebuggerUrl, { selector: sel, text, clear, pressEnter });
+      return okJson({ ...res, ref: ref || null });
     } catch (e) {
       return errText(e);
     }
@@ -603,26 +946,174 @@ server.tool(
 
 server.tool(
   "mailogin_browser_screenshot",
-  "Capture a PNG screenshot of the active tab. Pass savePath to save to disk, or omit to return base64 image.",
+  "Capture a PNG or compressed JPEG screenshot of the active tab. Pass savePath to save to disk, or omit to return base64 image.",
   {
     fullPage: z.boolean().optional().default(false),
+    format: z.enum(["png", "jpeg"]).optional().default("png"),
+    quality: z.number().int().min(1).max(100).optional().describe("JPEG quality (1..100, default 75 when format='jpeg')"),
     savePath: z.string().optional(),
     profileId: z.string().optional(),
     tabIndex: z.number().int().min(0).optional(),
   },
-  async ({ fullPage, savePath, profileId, tabIndex }) => {
+  async ({ fullPage, format, quality, savePath, profileId, tabIndex }) => {
     try {
       const { driver, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
       const res =
         driver === "bidi"
           ? await bidi.screenshot(wsUrl, target.id, { fullPage, savePath })
-          : await cdp.screenshot(target.webSocketDebuggerUrl, { fullPage, savePath });
+          : await cdp.screenshot(target.webSocketDebuggerUrl, { fullPage, savePath, format, quality });
       if (res.base64) {
         return {
-          content: [{ type: "image", data: res.base64, mimeType: "image/png" }],
+          content: [{ type: "image", data: res.base64, mimeType: res.mimeType || "image/png" }],
         };
       }
       return okJson(res);
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_browser_cookies",
+  "Get, set, or clear cookies for the active browser profile tab.",
+  {
+    action: z.enum(["get", "set", "clear"]),
+    urls: z.array(z.string()).optional().describe("Optional URL filters for action='get' (CDP)"),
+    cookies: z.array(z.record(z.any())).optional().describe("Cookies array for action='set'"),
+    profileId: z.string().optional(),
+    tabIndex: z.number().int().min(0).optional(),
+  },
+  async ({ action, urls, cookies, profileId, tabIndex }) => {
+    try {
+      const { driver, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      if (action === "get") {
+        const list =
+          driver === "bidi"
+            ? await bidi.getCookies(wsUrl, target.id)
+            : await cdp.getCookies(target.webSocketDebuggerUrl, urls);
+        return okJson({ driver, count: list.length, cookies: list });
+      }
+      if (action === "set") {
+        if (!Array.isArray(cookies) || cookies.length === 0) {
+          throw new Error("Provide non-empty cookies array for action='set'");
+        }
+        const res =
+          driver === "bidi"
+            ? await bidi.setCookies(wsUrl, cookies)
+            : await cdp.setCookies(target.webSocketDebuggerUrl, cookies);
+        return okJson({ driver, ...res });
+      }
+      const res =
+        driver === "bidi"
+          ? await bidi.clearCookies(wsUrl)
+          : await cdp.clearCookies(target.webSocketDebuggerUrl);
+      return okJson({ driver, ...res });
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_browser_batch",
+  "Execute up to 20 browser actions sequentially in a single MCP call (navigate, wait, click, type, press_key, evaluate, snapshot).",
+  {
+    profileId: z.string().optional(),
+    tabIndex: z.number().int().min(0).optional(),
+    stopOnError: z.boolean().optional().default(true),
+    steps: z
+      .array(
+        z.object({
+          action: z.enum(["navigate", "wait", "click", "type", "press_key", "evaluate", "snapshot"]),
+          url: z.string().optional(),
+          waitMs: z.number().int().min(0).max(15000).optional(),
+          ref: z.string().optional(),
+          selector: z.string().optional(),
+          text: z.string().optional(),
+          x: z.number().optional(),
+          y: z.number().optional(),
+          clear: z.boolean().optional(),
+          pressEnter: z.boolean().optional(),
+          key: z.string().optional(),
+          expression: z.string().optional(),
+          timeoutMs: z.number().int().min(200).max(30000).optional(),
+          maxElements: z.number().int().min(1).max(200).optional(),
+          maxTextChars: z.number().int().min(200).max(20000).optional(),
+        })
+      )
+      .min(1)
+      .max(20),
+  },
+  async ({ profileId, tabIndex, stopOnError, steps }) => {
+    try {
+      const { driver, profileId: pid, wsUrl, target } = await resolveBrowserTarget(profileId, tabIndex);
+      const results = [];
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
+        try {
+          let out;
+          if (s.action === "navigate") {
+            if (!s.url) throw new Error("url required for navigate");
+            out =
+              driver === "bidi"
+                ? await bidi.navigate(wsUrl, target.id, s.url, s.waitMs ?? 1500)
+                : await cdp.navigate(target.webSocketDebuggerUrl, s.url, s.waitMs ?? 1500);
+          } else if (s.action === "wait") {
+            if (!s.selector && !s.text) throw new Error("selector or text required for wait");
+            out =
+              driver === "bidi"
+                ? await bidi.waitFor(wsUrl, target.id, { selector: s.selector, text: s.text, timeoutMs: s.timeoutMs ?? 10000 })
+                : await cdp.waitFor(target.webSocketDebuggerUrl, { selector: s.selector, text: s.text, timeoutMs: s.timeoutMs ?? 10000 });
+          } else if (s.action === "click") {
+            let sel = s.selector;
+            let cx = s.x;
+            let cy = s.y;
+            if (s.ref) {
+              const mapped = resolveBrowserRef(pid, target.id, s.ref);
+              sel = mapped.selector;
+              if (cx === undefined) cx = mapped.x;
+              if (cy === undefined) cy = mapped.y;
+            }
+            out =
+              driver === "bidi"
+                ? await bidi.click(wsUrl, target.id, { selector: sel, x: cx, y: cy })
+                : await cdp.click(target.webSocketDebuggerUrl, { selector: sel, x: cx, y: cy });
+          } else if (s.action === "type") {
+            let sel = s.selector;
+            if (s.ref) sel = resolveBrowserRef(pid, target.id, s.ref).selector;
+            if (!sel) throw new Error("ref or selector required for type");
+            out =
+              driver === "bidi"
+                ? await bidi.typeText(wsUrl, target.id, { selector: sel, text: s.text || "", clear: s.clear ?? true, pressEnter: s.pressEnter ?? false })
+                : await cdp.typeText(target.webSocketDebuggerUrl, { selector: sel, text: s.text || "", clear: s.clear ?? true, pressEnter: s.pressEnter ?? false });
+          } else if (s.action === "press_key") {
+            if (!s.key) throw new Error("key required for press_key");
+            out =
+              driver === "bidi"
+                ? await bidi.pressKey(wsUrl, target.id, s.key)
+                : await cdp.pressKey(target.webSocketDebuggerUrl, s.key);
+          } else if (s.action === "evaluate") {
+            if (!s.expression) throw new Error("expression required for evaluate");
+            out =
+              driver === "bidi"
+                ? { value: await bidi.evaluate(wsUrl, target.id, s.expression) }
+                : { value: await cdp.evaluate(target.webSocketDebuggerUrl, s.expression) };
+          } else if (s.action === "snapshot") {
+            const snap =
+              driver === "bidi"
+                ? await bidi.snapshot(wsUrl, target.id, s.maxElements ?? 80, s.maxTextChars ?? 4000)
+                : await cdp.snapshot(target.webSocketDebuggerUrl, s.maxElements ?? 80, s.maxTextChars ?? 4000);
+            storeBrowserRefs(pid, target.id, snap.elements);
+            out = snap;
+          }
+          results.push({ step: i, action: s.action, ok: true, result: out });
+        } catch (err) {
+          results.push({ step: i, action: s.action, ok: false, error: err.message });
+          if (stopOnError) break;
+        }
+      }
+      return okJson({ driver, profileId: pid, completed: results.length, total: steps.length, results });
     } catch (e) {
       return errText(e);
     }
@@ -701,7 +1192,8 @@ server.tool(
     try {
       const device = db.createAndroidDevice(args);
       const avdFiles = android.ensureAvdFiles(device);
-      return okJson({ device, avdFiles });
+      const uiNotified = await notifyUi("android");
+      return okJson({ device, avdFiles, uiNotified });
     } catch (e) {
       return errText(e);
     }
@@ -727,7 +1219,8 @@ server.tool(
     try {
       const device = db.getAndroidDevice(deviceId);
       const updated = db.updateAndroidDevice(device.id, rest);
-      return okJson(updated);
+      const uiNotified = await notifyUi("android");
+      return okJson({ ...updated, uiNotified });
     } catch (e) {
       return errText(e);
     }
@@ -750,7 +1243,9 @@ server.tool(
       }
       const res = db.deleteAndroidDevice(device.id, removeAvdDir);
       if (selectedAndroidId === device.id) selectedAndroidId = null;
-      return okJson(res);
+      androidRefsByDevice.delete(device.id);
+      const uiNotified = await notifyUi("android");
+      return okJson({ ...res, uiNotified });
     } catch (e) {
       return errText(e);
     }
@@ -770,7 +1265,8 @@ server.tool(
   async ({ deviceId, headless, waitBoot, timeoutMs, select }) => {
     try {
       const device = db.getAndroidDevice(deviceId);
-      const res = await android.startDevice(device, { headless, waitBoot, timeoutMs });
+      const proxy = device.proxyId ? db.getProxyById(device.proxyId) : null;
+      const res = await android.startDevice(device, { headless, waitBoot, timeoutMs, proxy });
       if (select !== false) selectedAndroidId = device.id;
       return okJson({ selectedAndroidId, ...res });
     } catch (e) {
@@ -815,15 +1311,18 @@ server.tool(
 
 server.tool(
   "mailogin_android_ui_snapshot",
-  "Dump the active Android screen UI hierarchy via uiautomator into compact elements with text, resourceId, contentDesc, and center (x, y).",
+  "Dump the active Android screen UI hierarchy via uiautomator (with retries) into compact elements with short refs (a1/a2), text, resourceId, contentDesc, and center (x, y).",
   {
     deviceId: z.string().optional(),
     maxElements: z.number().int().min(1).max(200).optional().default(100),
+    interactiveOnly: z.boolean().optional().default(true),
   },
-  async ({ deviceId, maxElements }) => {
+  async ({ deviceId, maxElements, interactiveOnly }) => {
     try {
-      const { serial } = await resolveAndroidTarget(deviceId);
-      return okJson(await android.uiSnapshot(serial, { maxElements }));
+      const { device, serial } = await resolveAndroidTarget(deviceId);
+      const snap = await android.uiSnapshot(serial, { maxElements, interactiveOnly });
+      storeAndroidRefs(device.id, snap.elements);
+      return okJson(snap);
     } catch (e) {
       return errText(e);
     }
@@ -832,8 +1331,9 @@ server.tool(
 
 server.tool(
   "mailogin_android_tap",
-  "Tap an Android UI element by text, resourceId, contentDesc, snapshot index, or (x, y) coordinates. Supports longPressMs.",
+  "Tap an Android UI element by short snapshot ref (e.g. 'a1'), text, resourceId, contentDesc, snapshot index, or (x, y) coordinates. Supports longPressMs.",
   {
+    ref: z.string().optional().describe("Short element ref from mailogin_android_ui_snapshot (e.g. 'a1')"),
     text: z.string().optional(),
     resourceId: z.string().optional(),
     contentDesc: z.string().optional(),
@@ -843,10 +1343,16 @@ server.tool(
     longPressMs: z.number().int().min(0).max(10000).optional().default(0),
     deviceId: z.string().optional(),
   },
-  async ({ deviceId, ...opts }) => {
+  async ({ deviceId, ref, ...opts }) => {
     try {
-      const { serial } = await resolveAndroidTarget(deviceId);
-      return okJson(await android.tap(serial, opts));
+      const { device, serial } = await resolveAndroidTarget(deviceId);
+      if (ref) {
+        const mapped = resolveAndroidRef(device.id, ref);
+        opts.x = mapped.x;
+        opts.y = mapped.y;
+      }
+      const res = await android.tap(serial, opts);
+      return okJson({ ...res, ref: ref || null });
     } catch (e) {
       return errText(e);
     }
@@ -877,9 +1383,10 @@ server.tool(
 
 server.tool(
   "mailogin_android_type",
-  "Type text into an Android input field (optionally tapping by textSelector/resourceId/index first). Supports Vietnamese/Unicode via ADBKeyboard.",
+  "Type text into an Android input field (optionally tapping by short ref, textSelector, resourceId, or index first). Supports Vietnamese/Unicode via ADBKeyboard.",
   {
     text: z.string(),
+    ref: z.string().optional().describe("Short element ref from mailogin_android_ui_snapshot (e.g. 'a1')"),
     textSelector: z.string().optional(),
     resourceId: z.string().optional(),
     index: z.number().int().min(0).optional(),
@@ -887,10 +1394,16 @@ server.tool(
     pressEnter: z.boolean().optional().default(false),
     deviceId: z.string().optional(),
   },
-  async ({ deviceId, ...opts }) => {
+  async ({ deviceId, ref, ...opts }) => {
     try {
-      const { serial } = await resolveAndroidTarget(deviceId);
-      return okJson(await android.typeText(serial, opts));
+      const { device, serial } = await resolveAndroidTarget(deviceId);
+      if (ref) {
+        const mapped = resolveAndroidRef(device.id, ref);
+        await android.tap(serial, { x: mapped.x, y: mapped.y });
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const res = await android.typeText(serial, opts);
+      return okJson({ ...res, ref: ref || null });
     } catch (e) {
       return errText(e);
     }
@@ -1034,6 +1547,134 @@ server.tool(
       }
       const { serial } = await resolveAndroidTarget(deviceId);
       return okJson(await android.deviceControl(serial, { action, ...opts }));
+    } catch (e) {
+      return errText(e);
+    }
+  }
+);
+
+server.tool(
+  "mailogin_android_batch",
+  "Execute up to 20 Android actions sequentially in a single MCP call (tap, swipe, type, press_key, wait_for, app, ui_snapshot).",
+  {
+    deviceId: z.string().optional(),
+    stopOnError: z.boolean().optional().default(true),
+    steps: z
+      .array(
+        z.object({
+          action: z.enum(["tap", "swipe", "type", "press_key", "wait_for", "app", "ui_snapshot"]),
+          ref: z.string().optional(),
+          text: z.string().optional(),
+          textSelector: z.string().optional(),
+          resourceId: z.string().optional(),
+          contentDesc: z.string().optional(),
+          index: z.number().int().min(0).optional(),
+          x: z.number().optional(),
+          y: z.number().optional(),
+          longPressMs: z.number().int().min(0).max(10000).optional(),
+          direction: z.enum(["up", "down", "left", "right"]).optional(),
+          x1: z.number().optional(),
+          y1: z.number().optional(),
+          x2: z.number().optional(),
+          y2: z.number().optional(),
+          durationMs: z.number().int().min(50).max(5000).optional(),
+          clear: z.boolean().optional(),
+          pressEnter: z.boolean().optional(),
+          key: z.string().optional(),
+          timeoutMs: z.number().int().min(500).max(30000).optional(),
+          appAction: z.enum(["list", "install", "uninstall", "open", "open_url", "stop", "clear", "current"]).optional(),
+          packageName: z.string().optional(),
+          activity: z.string().optional(),
+          apkPath: z.string().optional(),
+          url: z.string().optional(),
+          maxElements: z.number().int().min(1).max(200).optional(),
+          interactiveOnly: z.boolean().optional(),
+        })
+      )
+      .min(1)
+      .max(20),
+  },
+  async ({ deviceId, stopOnError, steps }) => {
+    try {
+      const { device, serial } = await resolveAndroidTarget(deviceId);
+      const results = [];
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
+        try {
+          let out;
+          if (s.action === "tap") {
+            let tx = s.x;
+            let ty = s.y;
+            if (s.ref) {
+              const mapped = resolveAndroidRef(device.id, s.ref);
+              tx = mapped.x;
+              ty = mapped.y;
+            }
+            out = await android.tap(serial, {
+              text: s.text,
+              resourceId: s.resourceId,
+              contentDesc: s.contentDesc,
+              index: s.index,
+              x: tx,
+              y: ty,
+              longPressMs: s.longPressMs,
+            });
+          } else if (s.action === "swipe") {
+            out = await android.swipe(serial, {
+              direction: s.direction,
+              x1: s.x1,
+              y1: s.y1,
+              x2: s.x2,
+              y2: s.y2,
+              durationMs: s.durationMs ?? 300,
+            });
+          } else if (s.action === "type") {
+            if (s.ref) {
+              const mapped = resolveAndroidRef(device.id, s.ref);
+              await android.tap(serial, { x: mapped.x, y: mapped.y });
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            out = await android.typeText(serial, {
+              text: s.text || "",
+              textSelector: s.textSelector,
+              resourceId: s.resourceId,
+              index: s.index,
+              clear: s.clear ?? false,
+              pressEnter: s.pressEnter ?? false,
+            });
+          } else if (s.action === "press_key") {
+            if (!s.key) throw new Error("key required for press_key");
+            out = await android.pressKey(serial, s.key);
+          } else if (s.action === "wait_for") {
+            out = await android.waitFor(serial, {
+              text: s.text,
+              resourceId: s.resourceId,
+              contentDesc: s.contentDesc,
+              timeoutMs: s.timeoutMs ?? 10000,
+            });
+          } else if (s.action === "app") {
+            out = await android.appAction(serial, {
+              action: s.appAction || "current",
+              packageName: s.packageName,
+              activity: s.activity,
+              apkPath: s.apkPath,
+              url: s.url,
+            });
+          } else if (s.action === "ui_snapshot") {
+            const snap = await android.uiSnapshot(serial, {
+              maxElements: s.maxElements ?? 100,
+              interactiveOnly: s.interactiveOnly ?? true,
+            });
+            storeAndroidRefs(device.id, snap.elements);
+            out = snap;
+          }
+          results.push({ step: i, action: s.action, ok: true, result: out });
+        } catch (err) {
+          results.push({ step: i, action: s.action, ok: false, error: err.message });
+          if (stopOnError) break;
+        }
+      }
+      return okJson({ deviceId: device.id, serial, completed: results.length, total: steps.length, results });
     } catch (e) {
       return errText(e);
     }

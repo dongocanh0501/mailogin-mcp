@@ -4,9 +4,25 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const DATA_DIR =
-  process.env.MAILOGIN_DATA_DIR ||
-  path.join(os.homedir(), ".local", "share", "com.antibrowser.desktop");
+function defaultDataDir() {
+  if (process.platform === "win32") {
+    return path.join(
+      process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
+      "com.antibrowser.desktop"
+    );
+  }
+  if (process.platform === "darwin") {
+    return path.join(
+      os.homedir(),
+      "Library",
+      "Application Support",
+      "com.antibrowser.desktop"
+    );
+  }
+  return path.join(os.homedir(), ".local", "share", "com.antibrowser.desktop");
+}
+
+export const DATA_DIR = process.env.MAILOGIN_DATA_DIR || defaultDataDir();
 export const DB_PATH = path.join(DATA_DIR, "antibrowser.db");
 export const PROFILES_DIR = path.join(DATA_DIR, "profiles");
 export const ANDROID_AVDS_DIR = path.join(DATA_DIR, "android", "avds");
@@ -31,6 +47,53 @@ function openDb(readOnly = false) {
   return db;
 }
 
+function checkpointWal(db) {
+  try {
+    db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+  } catch {
+    // ignore checkpoint error if DB is busy or read-only
+  }
+}
+
+function syncSleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function removeDirWithRetry(targetPath, attempts = 5, delayMs = 600) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      fs.rmSync(targetPath, { recursive: true, force: true });
+      return true;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code || "";
+      if (
+        (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY" || code === "EACCES") &&
+        i < attempts - 1
+      ) {
+        syncSleep(delayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return false;
+}
+
+export function getSettings() {
+  const db = openDb(true);
+  try {
+    const rows = db.prepare("SELECT key, value FROM settings").all();
+    const out = {};
+    for (const r of rows) out[r.key] = r.value;
+    return out;
+  } finally {
+    db.close();
+  }
+}
+
 const OS_PLATFORMS = {
   linux: "Linux x86_64",
   windows: "Win32",
@@ -42,7 +105,13 @@ export function randomSeed() {
 }
 
 export function buildFingerprint(opts = {}) {
-  const osName = opts.os || "linux";
+  const defaultOs =
+    process.platform === "win32"
+      ? "windows"
+      : process.platform === "darwin"
+        ? "macos"
+        : "linux";
+  const osName = opts.os || defaultOs;
   const lang = opts.language || "en-US";
   const baseLang = lang.includes("-") ? lang.split("-")[0] : lang;
   const languages =
@@ -141,6 +210,164 @@ export function listProxies() {
   }
 }
 
+export function getProxyById(proxyId) {
+  assertSafeId(proxyId, "proxyId");
+  const db = openDb(true);
+  try {
+    return (
+      db
+        .prepare(
+          `SELECT id, name, protocol, host, port, username, enabled, status,
+                  exit_ip, latency_ms, country, country_code, city, timezone, isp,
+                  last_checked_at, created_at, updated_at
+           FROM proxies
+           WHERE id = ?`
+        )
+        .get(proxyId) || null
+    );
+  } finally {
+    db.close();
+  }
+}
+
+export function createProxy(opts = {}) {
+  if (opts.password) {
+    throw new Error(
+      "Creating proxies with passwords via SQLite is not supported yet because MaiLogin encrypts passwords in the `secrets` table using `master.key`. Add authenticated proxies in the MaiLogin UI, or omit `password` for unauthenticated/IP-whitelisted proxies."
+    );
+  }
+  const name = String(opts.name || "").trim();
+  const protocol = String(opts.protocol || "http").toLowerCase();
+  const host = String(opts.host || "").trim();
+  const port = Number(opts.port);
+  const username = opts.username !== undefined && opts.username !== null ? String(opts.username).trim() || null : null;
+  const enabled = opts.enabled === false ? 0 : 1;
+
+  if (!name) throw new Error("Proxy name is required");
+  if (!["http", "https", "socks5"].includes(protocol)) {
+    throw new Error(`Unsupported proxy protocol: ${protocol}`);
+  }
+  if (!host) throw new Error("Proxy host is required");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid proxy port: ${opts.port}`);
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const db = openDb(false);
+  try {
+    db.prepare(
+      `INSERT INTO proxies (
+        id, name, protocol, host, port, username, enabled, status,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'never_checked', ?, ?)`
+    ).run(id, name, protocol, host, port, username, enabled, now, now);
+    checkpointWal(db);
+    return getProxyById(id);
+  } finally {
+    db.close();
+  }
+}
+
+export function updateProxy(proxyId, opts = {}) {
+  assertSafeId(proxyId, "proxyId");
+  if (opts.password) {
+    throw new Error(
+      "Updating proxy passwords via SQLite is not supported yet because MaiLogin encrypts passwords in the `secrets` table using `master.key`."
+    );
+  }
+  const db = openDb(false);
+  try {
+    const existing = db.prepare("SELECT * FROM proxies WHERE id = ?").get(proxyId);
+    if (!existing) throw new Error(`Proxy not found: ${proxyId}`);
+
+    const nextName = opts.name !== undefined ? String(opts.name).trim() : existing.name;
+    const nextProto = opts.protocol !== undefined ? String(opts.protocol).toLowerCase() : existing.protocol;
+    const nextHost = opts.host !== undefined ? String(opts.host).trim() : existing.host;
+    const nextPort = opts.port !== undefined ? Number(opts.port) : existing.port;
+    const nextUser =
+      opts.username !== undefined
+        ? opts.username === null
+          ? null
+          : String(opts.username).trim() || null
+        : existing.username;
+    const nextEnabled = opts.enabled !== undefined ? (opts.enabled ? 1 : 0) : existing.enabled;
+
+    if (!nextName) throw new Error("Proxy name cannot be empty");
+    if (!["http", "https", "socks5"].includes(nextProto)) {
+      throw new Error(`Unsupported proxy protocol: ${nextProto}`);
+    }
+    if (!nextHost) throw new Error("Proxy host cannot be empty");
+    if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
+      throw new Error(`Invalid proxy port: ${nextPort}`);
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE proxies
+       SET name = ?, protocol = ?, host = ?, port = ?, username = ?, enabled = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(nextName, nextProto, nextHost, nextPort, nextUser, nextEnabled, now, proxyId);
+    checkpointWal(db);
+    return getProxyById(proxyId);
+  } finally {
+    db.close();
+  }
+}
+
+export function deleteProxy(proxyId) {
+  assertSafeId(proxyId, "proxyId");
+  const db = openDb(false);
+  try {
+    const existing = db.prepare("SELECT id, name FROM proxies WHERE id = ?").get(proxyId);
+    if (!existing) throw new Error(`Proxy not found: ${proxyId}`);
+
+    const pCount = db.prepare("SELECT COUNT(*) AS c FROM profiles WHERE proxy_id = ?").get(proxyId).c;
+    const aCount = db.prepare("SELECT COUNT(*) AS c FROM android_devices WHERE proxy_id = ?").get(proxyId).c;
+    if (pCount > 0 || aCount > 0) {
+      throw new Error(
+        `Proxy "${existing.name}" is still assigned to ${pCount} profile(s) and ${aCount} Android device(s). Unassign it first.`
+      );
+    }
+
+    db.prepare("DELETE FROM proxies WHERE id = ?").run(proxyId);
+    checkpointWal(db);
+    return { deleted: true, proxyId };
+  } finally {
+    db.close();
+  }
+}
+
+export function updateProxyCheckResult(proxyId, res = {}) {
+  assertSafeId(proxyId, "proxyId");
+  const db = openDb(false);
+  try {
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE proxies
+       SET status = ?, exit_ip = ?, latency_ms = ?, country = ?, country_code = ?,
+           city = ?, timezone = ?, isp = ?, last_checked_at = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      res.status || "error",
+      res.exitIp ?? null,
+      res.latencyMs ?? null,
+      res.country ?? null,
+      res.countryCode ?? null,
+      res.city ?? null,
+      res.timezone ?? null,
+      res.isp ?? null,
+      now,
+      now,
+      proxyId
+    );
+    checkpointWal(db);
+    return getProxyById(proxyId);
+  } finally {
+    db.close();
+  }
+}
+
 export function createProfile(opts) {
   const name = (opts.name || "").trim();
   if (!name) throw new Error("Profile name is required");
@@ -190,6 +417,7 @@ export function createProfile(opts) {
       now
     );
     db.exec("COMMIT;");
+    checkpointWal(db);
 
     return {
       id,
@@ -280,6 +508,7 @@ export function updateProfile(profileId, opts = {}) {
       now,
       profileId
     );
+    checkpointWal(db);
 
     return {
       id: profileId,
@@ -306,6 +535,7 @@ export function deleteProfile(profileId, removeDataDir = true) {
     if (!existing) throw new Error(`Profile not found: ${profileId}`);
     userDataDir = existing.user_data_dir;
     db.prepare("DELETE FROM profiles WHERE id = ?").run(profileId);
+    checkpointWal(db);
   } finally {
     db.close();
   }
@@ -315,8 +545,7 @@ export function deleteProfile(profileId, removeDataDir = true) {
     const resolvedBase = path.resolve(PROFILES_DIR) + path.sep;
     const resolvedTarget = path.resolve(userDataDir);
     if (resolvedTarget.startsWith(resolvedBase) && fs.existsSync(resolvedTarget)) {
-      fs.rmSync(resolvedTarget, { recursive: true, force: true });
-      removedDir = true;
+      removedDir = removeDirWithRetry(resolvedTarget);
     }
   }
   return { deleted: true, profileId, removedDir };
@@ -562,6 +791,7 @@ export function createAndroidDevice(opts) {
       now
     );
     db.exec("COMMIT;");
+    checkpointWal(db);
 
     return getAndroidDevice(id);
   } catch (err) {
@@ -642,6 +872,7 @@ export function updateAndroidDevice(deviceId, opts = {}) {
       now,
       deviceId
     );
+    checkpointWal(db);
 
     return getAndroidDevice(deviceId);
   } finally {
@@ -662,6 +893,7 @@ export function deleteAndroidDevice(deviceId, removeAvdDir = true) {
     avdDir = existing.avd_dir;
     avdName = existing.avd_name;
     db.prepare("DELETE FROM android_devices WHERE id = ?").run(deviceId);
+    checkpointWal(db);
   } finally {
     db.close();
   }
@@ -671,13 +903,17 @@ export function deleteAndroidDevice(deviceId, removeAvdDir = true) {
     const resolvedBase = path.resolve(ANDROID_AVDS_DIR) + path.sep;
     const resolvedTarget = path.resolve(avdDir);
     if (resolvedTarget.startsWith(resolvedBase) && fs.existsSync(resolvedTarget)) {
-      fs.rmSync(resolvedTarget, { recursive: true, force: true });
-      removedDir = true;
+      removedDir = removeDirWithRetry(resolvedTarget);
     }
     if (avdName) {
       const iniPath = path.resolve(ANDROID_AVDS_DIR, `${avdName}.ini`);
       if (iniPath.startsWith(resolvedBase) && fs.existsSync(iniPath)) {
-        fs.unlinkSync(iniPath);
+        try {
+          fs.unlinkSync(iniPath);
+        } catch {
+          syncSleep(300);
+          if (fs.existsSync(iniPath)) fs.unlinkSync(iniPath);
+        }
       }
     }
   }

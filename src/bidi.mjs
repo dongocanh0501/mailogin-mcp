@@ -317,6 +317,7 @@ export async function snapshot(wsUrl, contextId, maxElements = 80, maxTextChars 
       const r = el.getBoundingClientRect();
       const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
       elements.push({
+        ref: 'e' + (elements.length + 1),
         index: elements.length,
         tag: el.tagName.toLowerCase(),
         type: el.getAttribute('type') || undefined,
@@ -512,7 +513,40 @@ export async function screenshot(wsUrl, contextId, { fullPage = false, savePath 
     const abs = path.resolve(savePath);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, Buffer.from(data, "base64"));
-    return { saved: abs, bytes: Buffer.byteLength(data, "base64") };
+    return { saved: abs, bytes: Buffer.byteLength(data, "base64"), format: "png", mimeType: "image/png" };
   }
-  return { base64: data, mimeType: "image/png" };
+  return { base64: data, format: "png", mimeType: "image/png", bytes: Buffer.byteLength(data, "base64") };
+}
+
+export async function getCookies(wsUrl, contextId) {
+  const s = await getSession(wsUrl);
+  const res = await s.send("storage.getCookies", {
+    partition: contextId ? { type: "context", context: contextId } : undefined,
+  });
+  return res.cookies || [];
+}
+
+export async function setCookies(wsUrl, cookies) {
+  const s = await getSession(wsUrl);
+  const list = Array.isArray(cookies) ? cookies : [];
+  for (const c of list) {
+    await s.send("storage.setCookie", {
+      cookie: {
+        name: c.name,
+        value: { type: "string", value: String(c.value ?? "") },
+        domain: c.domain,
+        path: c.path || "/",
+        httpOnly: Boolean(c.httpOnly),
+        secure: Boolean(c.secure),
+        expiry: c.expires ? Math.floor(Number(c.expires)) : undefined,
+      },
+    });
+  }
+  return { set: list.length };
+}
+
+export async function clearCookies(wsUrl) {
+  const s = await getSession(wsUrl);
+  await s.send("storage.deleteCookies", {});
+  return { cleared: true };
 }

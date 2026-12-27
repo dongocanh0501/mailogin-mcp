@@ -53,62 +53,106 @@ export async function closeTab(cdpBaseUrl, targetId) {
   return { closed: targetId };
 }
 
-export async function withCdp(wsUrl, fn, timeoutMs = 20000) {
+const cdpSessions = new Map();
+const CDP_IDLE_MS = 5 * 60 * 1000;
+
+function resetIdleTimer(state) {
+  if (state.idleTimer) clearTimeout(state.idleTimer);
+  state.idleTimer = setTimeout(() => {
+    closeSession(state.wsUrl);
+  }, CDP_IDLE_MS);
+  if (typeof state.idleTimer.unref === "function") state.idleTimer.unref();
+}
+
+export function closeSession(wsUrl) {
+  const s = cdpSessions.get(wsUrl);
+  if (!s) return;
+  cdpSessions.delete(wsUrl);
+  if (s.idleTimer) clearTimeout(s.idleTimer);
+  for (const p of s.pending.values()) {
+    clearTimeout(p.timer);
+    p.rej(new Error("CDP WebSocket closed"));
+  }
+  s.pending.clear();
+  try {
+    if (s.ws && (s.ws.readyState === WebSocket.OPEN || s.ws.readyState === WebSocket.CONNECTING)) {
+      s.ws.close();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function closeSessionsForBaseUrl(cdpBaseUrl) {
+  if (!cdpBaseUrl) return;
+  const hostPort = cdpBaseUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  for (const key of Array.from(cdpSessions.keys())) {
+    if (key.includes(hostPort)) {
+      closeSession(key);
+    }
+  }
+}
+
+async function getCdpSession(wsUrl, timeoutMs = 20000) {
   if (!wsUrl) throw new Error("Missing target webSocketDebuggerUrl");
-  return new Promise((resolve, reject) => {
+  const existing = cdpSessions.get(wsUrl);
+  if (existing && existing.ws && existing.ws.readyState === WebSocket.OPEN) {
+    resetIdleTimer(existing);
+    return existing;
+  }
+  if (existing && existing.connecting) {
+    return existing.connecting;
+  }
+  if (existing) {
+    closeSession(wsUrl);
+  }
+
+  const state = {
+    wsUrl,
+    ws: null,
+    nextId: 1,
+    pending: new Map(),
+    idleTimer: null,
+    connecting: null,
+  };
+
+  state.connecting = new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
-    let nextId = 1;
-    const pending = new Map();
+    state.ws = ws;
     let settled = false;
-
-    const cleanup = () => {
-      for (const p of pending.values()) {
-        clearTimeout(p.timer);
-      }
-      pending.clear();
-      try {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close();
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err instanceof Error ? err : new Error(String(err)));
-    };
 
     const send = (method, params = {}, cmdTimeoutMs = timeoutMs) =>
       new Promise((res, rej) => {
-        const id = nextId++;
+        if (ws.readyState !== WebSocket.OPEN) {
+          rej(new Error("CDP WebSocket is not open"));
+          return;
+        }
+        resetIdleTimer(state);
+        const id = state.nextId++;
         const timer = setTimeout(() => {
-          pending.delete(id);
+          state.pending.delete(id);
           rej(new Error(`CDP timeout (${cmdTimeoutMs}ms) on ${method}`));
         }, cmdTimeoutMs);
-        pending.set(id, { res, rej, timer });
+        state.pending.set(id, { res, rej, timer });
         ws.send(JSON.stringify({ id, method, params }));
       });
 
+    state.send = send;
+
     const openTimer = setTimeout(() => {
-      fail(new Error(`CDP WebSocket connect timeout (${timeoutMs}ms)`));
+      if (settled) return;
+      settled = true;
+      closeSession(wsUrl);
+      reject(new Error(`CDP WebSocket connect timeout (${timeoutMs}ms)`));
     }, timeoutMs);
 
-    ws.addEventListener("open", async () => {
+    ws.addEventListener("open", () => {
       clearTimeout(openTimer);
-      try {
-        const out = await fn(send);
-        if (!settled) {
-          settled = true;
-          cleanup();
-          resolve(out);
-        }
-      } catch (err) {
-        fail(err);
-      }
+      if (settled) return;
+      settled = true;
+      state.connecting = null;
+      resetIdleTimer(state);
+      resolve(state);
     });
 
     ws.addEventListener("message", (ev) => {
@@ -118,9 +162,9 @@ export async function withCdp(wsUrl, fn, timeoutMs = 20000) {
       } catch {
         return;
       }
-      if (msg.id && pending.has(msg.id)) {
-        const entry = pending.get(msg.id);
-        pending.delete(msg.id);
+      if (msg.id && state.pending.has(msg.id)) {
+        const entry = state.pending.get(msg.id);
+        state.pending.delete(msg.id);
         clearTimeout(entry.timer);
         if (msg.error) {
           entry.rej(
@@ -134,11 +178,36 @@ export async function withCdp(wsUrl, fn, timeoutMs = 20000) {
       }
     });
 
+    ws.addEventListener("close", () => {
+      clearTimeout(openTimer);
+      if (cdpSessions.get(wsUrl) === state) {
+        closeSession(wsUrl);
+      }
+      if (!settled) {
+        settled = true;
+        reject(new Error("CDP WebSocket closed before open"));
+      }
+    });
+
     ws.addEventListener("error", (ev) => {
       clearTimeout(openTimer);
-      fail(new Error(`CDP WebSocket error: ${ev.message || "connection failed"}`));
+      if (cdpSessions.get(wsUrl) === state) {
+        closeSession(wsUrl);
+      }
+      if (!settled) {
+        settled = true;
+        reject(new Error(`CDP WebSocket error: ${ev.message || "connection failed"}`));
+      }
     });
   });
+
+  cdpSessions.set(wsUrl, state);
+  return state.connecting;
+}
+
+export async function withCdp(wsUrl, fn, timeoutMs = 20000) {
+  const session = await getCdpSession(wsUrl, timeoutMs);
+  return fn(session.send);
 }
 
 async function evalInPage(send, expression) {
@@ -213,6 +282,7 @@ export async function snapshot(wsUrl, maxElements = 80, maxTextChars = 4000) {
         const r = el.getBoundingClientRect();
         const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
         elements.push({
+          ref: 'e' + (elements.length + 1),
           index: elements.length,
           tag: el.tagName.toLowerCase(),
           type: el.getAttribute('type') || undefined,
@@ -389,10 +459,17 @@ export async function evaluate(wsUrl, expression) {
   return withCdp(wsUrl, async (send) => evalInPage(send, expression));
 }
 
-export async function screenshot(wsUrl, { fullPage = false, savePath } = {}) {
+export async function screenshot(
+  wsUrl,
+  { fullPage = false, savePath, format = "png", quality } = {}
+) {
   return withCdp(wsUrl, async (send) => {
     await send("Page.enable");
-    const params = { format: "png" };
+    const fmt = format === "jpeg" ? "jpeg" : "png";
+    const params = { format: fmt };
+    if (fmt === "jpeg") {
+      params.quality = Math.max(1, Math.min(100, Number(quality ?? 75)));
+    }
     if (fullPage) {
       const metrics = await send("Page.getLayoutMetrics");
       const size = metrics.cssContentSize || metrics.contentSize;
@@ -408,12 +485,39 @@ export async function screenshot(wsUrl, { fullPage = false, savePath } = {}) {
       }
     }
     const { data } = await send("Page.captureScreenshot", params);
+    const mimeType = fmt === "jpeg" ? "image/jpeg" : "image/png";
     if (savePath) {
       const abs = path.resolve(savePath);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, Buffer.from(data, "base64"));
-      return { saved: abs, bytes: Buffer.byteLength(data, "base64") };
+      return { saved: abs, bytes: Buffer.byteLength(data, "base64"), format: fmt, mimeType };
     }
-    return { base64: data, mimeType: "image/png" };
+    return { base64: data, format: fmt, mimeType, bytes: Buffer.byteLength(data, "base64") };
+  });
+}
+
+export async function getCookies(wsUrl, urls) {
+  return withCdp(wsUrl, async (send) => {
+    await send("Network.enable");
+    const params = Array.isArray(urls) && urls.length > 0 ? { urls } : {};
+    const res = await send("Network.getCookies", params);
+    return res.cookies || [];
+  });
+}
+
+export async function setCookies(wsUrl, cookies) {
+  return withCdp(wsUrl, async (send) => {
+    await send("Network.enable");
+    const list = Array.isArray(cookies) ? cookies : [];
+    await send("Network.setCookies", { cookies: list });
+    return { set: list.length };
+  });
+}
+
+export async function clearCookies(wsUrl) {
+  return withCdp(wsUrl, async (send) => {
+    await send("Network.enable");
+    await send("Network.clearBrowserCookies");
+    return { cleared: true };
   });
 }
